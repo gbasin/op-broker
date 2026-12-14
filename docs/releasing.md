@@ -18,7 +18,8 @@ Use a private or disposable vault. Do not run lock tests while other work depend
 - Authorize a second account separately; verify each account retains its own approval.
 - Run `python3 live_test.py --account ACCOUNT --vault VAULT`. Verify its synthetic item is deleted. Recently Deleted remains under the product's normal retention policy.
 - Lock 1Password. Verify the next broker command requests authorization and exposes no vault result before approval; unlock and authorize manually.
-- Leave the broker idle for more than 10 minutes, without account CLI requests. Verify the next request requires renewed approval. Status inspection alone must not refresh authorization.
+- With default settings, leave the broker idle for more than 10 minutes, without account CLI requests. Verify the next request requires renewed approval. Status inspection alone must not refresh authorization.
+- With `--renew` enabled in a separate test terminal, approve one account with `op account get --account ACCOUNT >/dev/null` and leave it idle for 20 minutes. Check for two successes via `op --broker-status` and a successful `op whoami --account ACCOUNT >/dev/null` without another prompt. Verify the worker skips an unapproved account. In a separate lock test, lock before a scheduled check and verify it disarms without prompting.
 - Stop the broker; verify its dedicated tmux server exits and existing unrelated tmux sessions remain. Restart and approve again.
 
 The 12-hour hard limit follows 1Password's native implementation; document whether it was directly observed rather than implying a short test covers it.

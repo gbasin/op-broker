@@ -1,11 +1,13 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import subprocess
-from pathlib import Path
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
@@ -59,6 +61,23 @@ class InstallTests(unittest.TestCase):
         self.run_install("--uninstall")
         self.assertFalse((self.bin / "op").exists())
         self.assertFalse(self.runtime.exists())
+
+    def test_opt_in_is_carried_to_the_worker(self):
+        for args, expected in [(["--renew"], True), ([], False)]:
+            self.run_install("--real-op", sys.executable, *args)
+            info = json.loads(
+                subprocess.check_output([str(self.bin / "op"), "--broker-status"])
+            )
+            self.assertIs(info["renewal"]["enabled"], expected)
+            self.run_install("--uninstall")
+            self.assertFalse((self.bin / "op").exists())
+
+    def test_cannot_leave_a_renewing_worker_behind_when_disabling(self):
+        self.run_install("--real-op", sys.executable, "--renew")
+        subprocess.check_output([str(self.bin / "op"), "--broker-status"])
+        with self.assertRaisesRegex(SystemExit, "broker-stop"):
+            self.run_install()
+        self.run_install("--uninstall")
 
     def test_preserve_existing_and_subsequently_modified_files(self):
         self.bin.mkdir()

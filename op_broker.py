@@ -6,19 +6,20 @@ import ctypes
 import fcntl
 import json
 import os
-from pathlib import Path
-import shlex
+import plistlib
 import select
+import shlex
+import shutil
 import signal
 import socket
 import stat
 import struct
-import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def find_real_op():
@@ -248,6 +249,131 @@ def execute(conn, request, fds, real, tty_fd, server, accept_request):
             pass
 
 
+RENEW_SECONDS = 8 * 60
+IDLE_SECONDS = 10 * 60
+
+
+def console_unlocked():
+    try:
+        data = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-d1", "-a", "-l"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return any(
+            user.get("kCGSSessionUserIDKey") == os.getuid()
+            and user.get("kCGSSessionOnConsoleKey") is True
+            and user.get("kCGSessionLoginDoneKey") is True
+            and not user.get("CGSSessionScreenIsLocked", False)
+            for user in plistlib.loads(data)["IOConsoleUsers"]
+        )
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        plistlib.InvalidFileException,
+    ):
+        return False
+
+
+def desktop_request(request):
+    env = request["env"]
+    args = request["args"]
+    return (
+        not any(
+            k.startswith("OP_SESSION")
+            or k
+            in (
+                "OP_SERVICE_ACCOUNT_TOKEN",
+                "OP_CONNECT_HOST",
+                "OP_CONNECT_TOKEN",
+                "OP_CONFIG_DIR",
+            )
+            for k in env
+        )
+        and env.get("OP_BIOMETRIC_UNLOCK_ENABLED", "true") == "true"
+        and not any(arg.split("=", 1)[0] in ("--session", "--config") for arg in args)
+    )
+
+
+def renew_sessions(real):
+    env = dict(clean_daemon_env(), OP_BIOMETRIC_UNLOCK_ENABLED="true")
+
+    def call(*args, capture=False):
+        return subprocess.run(
+            [real, *args],
+            check=False,
+            env=env,
+            cwd=Path.home(),
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            timeout=4,
+        )
+
+    renewed = 0
+    if not console_unlocked():
+        return 0
+    try:
+        result = call("account", "list", "--format=json", capture=True)
+        if result.returncode:
+            return 0
+        accounts = json.loads(result.stdout)
+        for entry in accounts:
+            account = entry["account_uuid"]
+            if not isinstance(account, str) or not account.isalnum():
+                continue
+            if call("whoami", "--account", account).returncode:
+                continue
+            if not console_unlocked():
+                return 0
+            if call("account", "get", "--account", account).returncode:
+                return 0
+            renewed += 1
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return 0
+    return renewed
+
+
+class Renewal:
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.due = None
+        self.count = 0
+        self.last = None
+
+    def arm(self):
+        if self.enabled and self.due is None:
+            self.due = time.time() + RENEW_SECONDS
+
+    def delay(self):
+        if self.due is not None:
+            return max(0, self.due - time.time())
+
+    def tick(self, real):
+        if self.delay() != 0:
+            return
+        due, self.due = self.due, None
+        if time.time() - due >= IDLE_SECONDS - RENEW_SECONDS:
+            return
+        updated = renew_sessions(real)
+        if updated:
+            self.count += updated
+            self.last = int(time.time())
+            self.arm()
+
+    def status(self):
+        return {
+            "enabled": self.enabled,
+            "next_in_seconds": int(self.delay()) if self.due is not None else None,
+            "successful": self.count,
+            "last_success": self.last,
+        }
+
+
 def worker(directory, real):
     os.umask(0o077)
     directory = secure_dir(directory)
@@ -285,6 +411,7 @@ def worker(directory, real):
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGHUP, shutdown)
     pending = []
+    renewal = Renewal(os.environ.get("OP_BROKER_RENEW") == "1")
 
     def close_request(conn, fds):
         conn.close()
@@ -312,6 +439,7 @@ def worker(directory, real):
                         "real": real,
                         "queued": len(pending),
                         "version": __version__,
+                        "renewal": renewal.status(),
                     },
                 )
             elif method == "stop":
@@ -336,13 +464,26 @@ def worker(directory, real):
     try:
         while True:
             if not pending:
-                ready, _, _ = select.select([server], [], [])
+                ready, _, _ = select.select([server], [], [], renewal.delay())
                 if server in ready:
                     accept_request()
+                else:
+                    renewal.tick(real)
                 continue
             conn, request, fds = pending.pop(0)
             try:
+                desktop = renewal.enabled and desktop_request(request)
+                if desktop:
+                    request["env"].setdefault("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
                 rc = execute(conn, request, fds, real, tty_fd, server, accept_request)
+                if (
+                    desktop
+                    and rc == 0
+                    and request["args"][:1]
+                    not in (["--version"], ["--help"], ["help"], ["signout"])
+                    and request["args"][:2] != ["account", "list"]
+                ):
+                    renewal.arm()
                 send_json(conn, {"exit": rc})
             except Exception:
                 try:
@@ -364,6 +505,13 @@ def worker(directory, real):
         path.unlink(missing_ok=True)
         os.close(tty_fd)
         os.close(lock_fd)
+
+
+def startup_env():
+    env = clean_daemon_env()
+    if os.environ.get("OP_BROKER_RENEW") == "1":
+        env["OP_BROKER_RENEW"] = "1"
+    return env
 
 
 def clean_daemon_env():
@@ -428,7 +576,7 @@ def launch(directory, real):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            env=clean_daemon_env(),
+            env=startup_env(),
             timeout=5,
         )
         if r.returncode:
@@ -489,7 +637,7 @@ def connect(directory, real, autostart=True):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        env=clean_daemon_env(),
+        env=startup_env(),
     )
     for _ in range(100):
         try:
@@ -547,6 +695,15 @@ def client(args, directory, real, method="exec"):
     return code
 
 
+def state_directory(renew):
+    name = "op-broker-renew" if renew else "op-broker"
+    return Path(
+        os.environ.get(
+            "OP_BROKER_DIR", Path.home() / "Library/Application Support" / name
+        )
+    )
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "__worker":
         worker(sys.argv[2], sys.argv[3])
@@ -554,11 +711,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "__launch":
         launch(secure_dir(sys.argv[2]), sys.argv[3])
         return 0
-    directory = Path(
-        os.environ.get(
-            "OP_BROKER_DIR", str(Path.home() / "Library/Application Support/op-broker")
-        )
-    )
+    directory = state_directory(os.environ.get("OP_BROKER_RENEW") == "1")
     real = find_real_op()
     if not os.path.isabs(real) or Path(real).resolve() == Path(__file__).resolve():
         raise RuntimeError(

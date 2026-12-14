@@ -53,7 +53,19 @@ op --broker-version   # wrapper version
 op --version          # native 1Password CLI version
 ```
 
-Accounts require separate approvals. The broker does not poll to keep authorization alive. [1Password's native rules](https://www.1password.dev/cli/app-integration-security) govern expiration and app-lock revocation.
+Accounts require separate approvals. By default the broker leaves the native idle timeout in place. [1Password's native rules](https://developer.1password.com/docs/cli/app-integration-security/) govern expiration and app-lock revocation.
+
+## Optional session renewal
+
+Only enable renewal on a Mac where you trust all processes running under your user account. They can share an approved account's CLI access for up to 12 hours, even when you are away from the keyboard. Keep 1Password set to lock when the Mac locks or sleeps.
+
+Run `python3 install.py --renew` to opt in. Renewal uses a separate broker terminal, so approve each account once there. Normal desktop requests explicitly use the 1Password app integration so the CLI can find the app even when macOS restricts access to its settings file. Explicit manual and service credentials keep their own authentication paths.
+
+After a successful desktop request the worker schedules a check eight minutes later. With the console unlocked, it lists account metadata and checks each account with `op whoami`. Only an already authorized account gets an `op account get` request. It discards the output and schedules the next check if renewal succeeded. No vault item is read to keep a session active.
+
+A locked or unreadable console, a missed ten-minute deadline, or no remaining authorized accounts stops the timer. A long-running foreground command can delay a check. A lock or expiration between checking and refreshing can still cause a native prompt. The worker bounds each background call to four seconds. A later foreground request may require approval again.
+
+`op --broker-status` reports the next check in seconds, the number of successful account refreshes and the Unix timestamp of the most recent success. The timer is idle when `next_in_seconds` is null. To switch back, let pending work finish, run `op --broker-stop`, then run `python3 ~/.local/lib/op-broker/install.py` without `--renew`. This ends the renewing terminal and restores the default behavior.
 
 For interactive workflows that use `/dev/tty`, call `op-native` instead. `OP_BROKER_BYPASS=1` also selects native execution. Service-account and Connect environments retain native execution.
 
@@ -74,7 +86,7 @@ op-broker-uninstall
 
 Stop cancels active requests and ends the dedicated terminal; the next call starts a new one and needs approval. Stop the broker before installing an update so its next startup uses the updated worker.
 
-The installer records hashes and refuses to overwrite or remove modified managed files. It installs code in `~/.local/lib/op-broker` and launchers in `~/.local/bin`. The original CLI is preserved. Uninstall may leave the empty owner-only state directory and lock files under `~/Library/Application Support/op-broker`.
+The installer records hashes and refuses to overwrite or remove modified managed files. It installs code in `~/.local/lib/op-broker` and launchers in `~/.local/bin`. The original CLI is preserved. Uninstall may leave the empty owner-only state directory and lock files under `~/Library/Application Support/op-broker` or `~/Library/Application Support/op-broker-renew`.
 
 ## Tests
 

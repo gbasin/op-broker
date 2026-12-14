@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Install or remove only the files managed by this wrapper."""
 
+import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 HOME_DIR = Path.home()
@@ -61,6 +62,11 @@ def main():
     parser.add_argument(
         "--real-op", help="absolute path to the original signed op executable"
     )
+    parser.add_argument(
+        "--renew",
+        action="store_true",
+        help="refresh authorized desktop CLI sessions every eight minutes while unlocked",
+    )
     options = parser.parse_args()
     from op_broker import find_real_op, find_tmux
 
@@ -82,7 +88,21 @@ def main():
     if RUNTIME.stat().st_uid != os.getuid() or RUNTIME.stat().st_mode & 0o077:
         raise SystemExit("Runtime directory must be owned by you and mode 0700")
     if manifest.is_file():
-        for name, digest in json.loads(manifest.read_text())["files"].items():
+        installed = json.loads(manifest.read_text())
+        if installed.get("renew") and not options.renew:
+            from op_broker import open_lock, secure_dir, state_directory
+
+            folder = secure_dir(state_directory(True))
+            fd = open_lock(folder / "broker.lock")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(
+                    "Run op --broker-stop before disabling renewal"
+                ) from None
+            finally:
+                os.close(fd)
+        for name, digest in installed["files"].items():
             p = Path(name)
             if p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() != digest:
                 raise SystemExit(
@@ -113,6 +133,8 @@ def main():
         + shlex.quote(real)
         + "\n  export OP_BROKER_REAL\nfi\n"
     )
+    if options.renew:
+        launcher += "export OP_BROKER_RENEW=1\n"
     launcher += (
         "exec "
         + python
@@ -134,7 +156,11 @@ def main():
     for path, data in payloads.items():
         atomic(path, data, 0o600 if path.name.endswith((".py", ".md")) else 0o700)
         files[str(path)] = hashlib.sha256(data).hexdigest()
-    atomic(manifest, json.dumps({"files": files}, indent=2).encode(), 0o600)
+    atomic(
+        manifest,
+        json.dumps({"files": files, "renew": options.renew}, indent=2).encode(),
+        0o600,
+    )
     print("Installed " + str(BIN / "op") + "; native CLI preserved at " + real)
     print("Rollback: " + str(BIN / "op-broker-uninstall"))
 

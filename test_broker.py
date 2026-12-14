@@ -1,8 +1,8 @@
 import concurrent.futures
 import json
 import os
+import plistlib
 import pty
-from pathlib import Path
 import signal
 import socket
 import subprocess
@@ -10,6 +10,10 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import op_broker as broker
 
 WRAPPER = str(Path(__file__).with_name("op_broker.py"))
 FAKE = (
@@ -61,6 +65,158 @@ def alive(pid):
         return False
 
 
+class RenewalTests(unittest.TestCase):
+    def test_disabled_and_unarmed_never_poll(self):
+        with patch.object(broker, "renew_sessions") as refresh:
+            disabled = broker.Renewal(False)
+            disabled.arm()
+            for state in (disabled, broker.Renewal(True)):
+                self.assertIsNone(state.delay())
+                state.tick("op")
+            refresh.assert_not_called()
+
+    def test_timer_renews_twice_without_client_activity_then_stops(self):
+        state = broker.Renewal(True)
+        with (
+            patch.object(broker.time, "time", return_value=100) as clock,
+            patch.object(broker, "renew_sessions", side_effect=[2, 1, 0]) as refresh,
+        ):
+            state.arm()
+            self.assertEqual(state.delay(), 480)
+            clock.return_value = 579
+            state.arm()
+            state.tick("op")
+            refresh.assert_not_called()
+            for now in (580, 1060, 1540, 2020):
+                clock.return_value = now
+                state.tick("op")
+            self.assertEqual(refresh.call_count, 3)
+            self.assertEqual(
+                state.status(),
+                {
+                    "enabled": True,
+                    "successful": 3,
+                    "last_success": 1060,
+                    "next_in_seconds": None,
+                },
+            )
+
+    def test_missed_deadline_after_sleep_does_not_attempt_reauthentication(self):
+        state = broker.Renewal(True)
+        with (
+            patch.object(broker.time, "time", return_value=100) as clock,
+            patch.object(broker, "renew_sessions") as refresh,
+        ):
+            state.arm()
+            clock.return_value += 600
+            state.tick("op")
+            refresh.assert_not_called()
+            self.assertIsNone(state.delay())
+
+    def test_console_must_be_our_logged_in_unlocked_session(self):
+        session = {
+            "kCGSSessionUserIDKey": os.getuid(),
+            "kCGSSessionOnConsoleKey": True,
+            "kCGSessionLoginDoneKey": True,
+        }
+        with patch.object(broker.subprocess, "check_output") as read:
+            for override, allowed in [
+                ({}, True),
+                ({"CGSSessionScreenIsLocked": True}, False),
+                ({"kCGSSessionOnConsoleKey": False}, False),
+                ({"kCGSessionLoginDoneKey": False}, False),
+                ({"kCGSSessionUserIDKey": os.getuid() + 1}, False),
+            ]:
+                read.return_value = plistlib.dumps(
+                    {"IOConsoleUsers": [session | override]}
+                )
+                self.assertEqual(broker.console_unlocked(), allowed)
+            read.return_value = b"malformed"
+            self.assertFalse(broker.console_unlocked())
+            read.side_effect = subprocess.TimeoutExpired("ioreg", 2)
+            self.assertFalse(broker.console_unlocked())
+
+    def test_refresh_only_authorized_accounts_and_discard_output(self):
+        accounts = b'[{"account_uuid":"aa"},{"account_uuid":"bb"}]'
+        with (
+            patch.object(broker, "console_unlocked", return_value=True),
+            patch.dict(
+                os.environ,
+                OP_SESSION_example="dummy",
+                OP_SERVICE_ACCOUNT_TOKEN="dummy",
+                OTHER_PRIVATE="dummy",
+            ),
+            patch.object(
+                broker.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, accounts),
+                    subprocess.CompletedProcess([], 1),
+                    subprocess.CompletedProcess([], 0),
+                    subprocess.CompletedProcess([], 0),
+                ],
+            ) as run,
+        ):
+            self.assertEqual(broker.renew_sessions("/op"), 1)
+            self.assertEqual(
+                [c.args[0] for c in run.call_args_list],
+                [
+                    ["/op", "account", "list", "--format=json"],
+                    ["/op", "whoami", "--account", "aa"],
+                    ["/op", "whoami", "--account", "bb"],
+                    ["/op", "account", "get", "--account", "bb"],
+                ],
+            )
+            for idx, invocation in enumerate(run.call_args_list):
+                opts = invocation.kwargs
+                self.assertEqual(opts["stdin"], subprocess.DEVNULL)
+                self.assertEqual(opts["stderr"], subprocess.DEVNULL)
+                self.assertEqual(
+                    opts["stdout"], subprocess.DEVNULL if idx else subprocess.PIPE
+                )
+                self.assertFalse(
+                    {"OP_SESSION_example", "OP_SERVICE_ACCOUNT_TOKEN", "OTHER_PRIVATE"}
+                    & opts["env"].keys()
+                )
+                self.assertEqual(opts["env"]["OP_BIOMETRIC_UNLOCK_ENABLED"], "true")
+                self.assertLessEqual(opts["timeout"], 5)
+
+    def test_no_refresh_when_locked_expired_or_failing(self):
+        accounts = subprocess.CompletedProcess([], 0, b'[{"account_uuid":"aa"}]')
+        success = subprocess.CompletedProcess([], 0)
+        failure = subprocess.CompletedProcess([], 1)
+        for locks, responses in [
+            ([False], []),
+            ([True, False], [accounts, success]),
+            ([True], [accounts, failure]),
+            ([True], [failure]),
+            ([True], [subprocess.CompletedProcess([], 0, b"unreadable")]),
+            ([True, True], [accounts, success, failure]),
+            ([True, True], [accounts, success, subprocess.TimeoutExpired("op", 4)]),
+        ]:
+            with (
+                patch.object(broker, "console_unlocked", side_effect=locks),
+                patch.object(broker.subprocess, "run", side_effect=responses) as run,
+            ):
+                self.assertEqual(broker.renew_sessions("/op"), 0)
+                self.assertEqual(run.call_count, len(responses))
+
+    def test_non_desktop_credentials_are_unchanged(self):
+        for key in (
+            "OP_SESSION",
+            "OP_SESSION_team",
+            "OP_CONNECT_HOST",
+            "OP_SERVICE_ACCOUNT_TOKEN",
+            "OP_CONFIG_DIR",
+            "OP_BIOMETRIC_UNLOCK_ENABLED",
+        ):
+            self.assertFalse(
+                broker.desktop_request({"args": ["read"], "env": {key: "false"}})
+            )
+        for arg in ("--session", "--session=test", "--config", "--config=/tmp"):
+            self.assertFalse(broker.desktop_request({"args": ["read", arg], "env": {}}))
+
+
 class BrokerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(
@@ -91,6 +247,21 @@ class BrokerTests(unittest.TestCase):
     def tearDown(self):
         self.call("--broker-stop")
         self.temp.cleanup()
+
+    def test_renewal_arms_only_on_success_and_status_is_passive(self):
+        self.env["OP_BROKER_RENEW"] = "1"
+
+        def status():
+            return json.loads(self.call("--broker-status").stdout)["renewal"]
+
+        self.assertTrue(status()["enabled"])
+        self.call("exit", "3")
+        self.call("account", "list")
+        self.call("--version")
+        self.assertIsNone(status()["next_in_seconds"])
+        self.call("exit", "0")
+        self.assertIn(status()["next_in_seconds"], range(475, 481))
+        self.assertEqual(status()["successful"], 0)
 
     def test_bytes_stderr_large_input_and_nonzero(self):
         data = bytes(range(256)) * 16384
