@@ -28,7 +28,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Ensure tmux is installed
-        run: command -v tmux || brew install tmux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-tmux.sh
       - name: Compile and test without credentials
         run: |
           python -m compileall -q op_broker.py install.py live_test.py scripts
