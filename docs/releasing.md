@@ -22,4 +22,6 @@ Use a private or disposable vault. Do not run lock tests while other work depend
 - With `--renew` enabled in a separate test terminal, approve one account with `op account get --account ACCOUNT >/dev/null` and leave it idle for 20 minutes. Check for two successes via `op --broker-status` and a successful `op whoami --account ACCOUNT >/dev/null` without another prompt. Verify the worker skips an unapproved account. In a separate lock test, lock before a scheduled check and verify it disarms without prompting.
 - Stop the broker; verify its dedicated tmux server exits and existing unrelated tmux sessions remain. Restart and approve again.
 
+- With `--link-codex`, verify that direct Homebrew calls from independent Codex processes report the same worker as the installed wrapper. Exercise a real authenticated request, check native execution outside Codex, restore the symlink and verify the signed CLI. Relink if desired.
+
 The 12-hour hard limit follows 1Password's native implementation; document whether it was directly observed rather than implying a short test covers it.

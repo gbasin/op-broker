@@ -34,7 +34,21 @@ command -v op
 op --broker-status
 ```
 
-The installer does not edit shell startup files. Existing shells may need `rehash`; already-running agents may need a new session to inherit PATH changes. Absolute calls to the native CLI bypass the wrapper.
+The installer does not edit shell startup files. Existing shells may need `rehash`; already-running agents may need a new session to inherit PATH changes. Absolute calls to the native CLI bypass the wrapper by default.
+
+### Optional Homebrew routing for Codex
+
+If Codex calls the Homebrew path directly, run the following after installation on a Mac where you own the Homebrew prefix.
+
+```sh
+python3 -I ~/.local/lib/op-broker/install.py --link-codex
+# From a Codex shell on Apple Silicon
+/opt/homebrew/bin/op --broker-status
+```
+
+The installer verifies the 1Password signature and changes Homebrew's shared `bin/op` symlink to a small shell script beside the signed executable. The script selects the broker only for the installing user with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set. Other callers go straight to the signed executable. Explicit native, service account and Connect calls remain native. The shell markers are a routing hint. Code can still clear them or run the versioned executable directly.
+
+Homebrew upgrades can replace the link. Run the same `--link-codex` command again after a CLI upgrade. To restore the original link and keep the broker running, use `python3 -I ~/.local/lib/op-broker/install.py --unlink-codex`. Uninstall also restores a managed link.
 
 ## Use
 

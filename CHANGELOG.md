@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — 2026-12-15
+
+- Route absolute Homebrew CLI calls from Codex through the existing broker with opt-in `--link-codex`.
+- Check the native signature, file ownership and launcher hashes before linking. Preserve explicit native, service-account and Connect calls.
+- Restore the native symlink with `--unlink-codex` or by removing the installation that enabled routing.
+
 ## 0.2.0 — 2026-12-14
 
 - Add optional eight-minute renewal of approved desktop sessions on an unlocked Mac.

@@ -361,7 +361,8 @@ class BrokerTests(unittest.TestCase):
 
     def test_unsafe_directory_and_socket_rejected(self):
         directory = Path(self.env["OP_BROKER_DIR"])
-        directory.mkdir(mode=0o755)
+        directory.mkdir()
+        directory.chmod(0o755)
         self.assertEqual(self.call("context").returncode, 125)
         directory.chmod(0o700)
         (directory / "broker.sock").symlink_to(self.fake)
