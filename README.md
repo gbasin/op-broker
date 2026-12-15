@@ -36,19 +36,21 @@ op --broker-status
 
 The installer does not edit shell startup files. Existing shells may need `rehash`; already-running agents may need a new session to inherit PATH changes. Absolute calls to the native CLI bypass the wrapper by default.
 
-### Optional Homebrew routing for Codex
+### Optional Homebrew routing for coding agents
 
-If Codex calls the Homebrew path directly, run the following after installation on a Mac where you own the Homebrew prefix.
+A tool can skip PATH lookup and call Homebrew’s absolute `op` path. After installation, choose one routing option on a Mac where you own the Homebrew prefix. The default installation leaves the Homebrew link alone.
 
-```sh
-python3 -I ~/.local/lib/op-broker/install.py --link-codex
-# From a Codex shell on Apple Silicon
-/opt/homebrew/bin/op --broker-status
-```
+| Command | Sessions routed through the existing broker |
+| --- | --- |
+| `python3 -I ~/.local/lib/op-broker/install.py --link-codex` | Codex only |
+| `python3 -I ~/.local/lib/op-broker/install.py --link-agents` | Codex, Claude Code and Antigravity |
+| `python3 -I ~/.local/lib/op-broker/install.py --unlink-agents` | Restore the native Homebrew symlink |
 
-The installer verifies the 1Password signature and changes Homebrew's shared `bin/op` symlink to a small shell script beside the signed executable. The script selects the broker only for the installing user with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set. Other callers go straight to the signed executable. Explicit native, service account and Connect calls remain native. The shell markers are a routing hint. Code can still clear them or run the versioned executable directly.
+Run `--link-codex` to return to Codex alone. The older `--unlink-codex` command also restores native routing. Switching does not restart the broker. Homebrew upgrades can reset the link. Reapply your chosen command after an upgrade. Restore Codex-only or native routing before downgrading to 0.3.0.
 
-Homebrew upgrades can replace the link. Run the same `--link-codex` command again after a CLI upgrade. To restore the original link and keep the broker running, use `python3 -I ~/.local/lib/op-broker/install.py --unlink-codex`. Uninstall also restores a managed link.
+The installer checks the 1Password signature and points Homebrew's shared `bin/op` symlink at a script beside the signed executable. The script requires the installing UID and a nonempty marker from a selected agent. Codex uses `CODEX_THREAD_ID` or `CODEX_SESSION_ID`, Claude Code uses `CLAUDECODE` or `CLAUDE_CODE_SESSION_ID`, and Antigravity uses `ANTIGRAVITY_AGENT` or `ANTIGRAVITY_CONVERSATION_ID`. Markers are inherited by child processes and can be cleared or set by callers. Explicit native, service account and Connect calls remain native. Other users and unmarked terminals go straight to the signed executable. Direct calls to the versioned executable still bypass routing. This setting does not affect SSH approvals or app locking.
+
+From a selected agent shell, compare `op --broker-status` with `/opt/homebrew/bin/op --broker-status` on Apple Silicon or `/usr/local/bin/op --broker-status` on Intel. Both should show the same worker PID.
 
 ## Use
 
