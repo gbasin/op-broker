@@ -1,13 +1,11 @@
-This experimental macOS release adds optional renewal for already approved 1Password CLI accounts. The default installation keeps the normal idle timeout.
+This experimental macOS release adds opt-in routing for Codex sessions that invoke the Homebrew 1Password CLI by absolute path. Those calls can reuse your existing broker terminal even when they skip PATH lookup.
 
-### Enable renewal
+### Enable routing
 
-Let current broker work finish. If upgrading, run `op --broker-stop`. From the extracted archive, run `python3 install.py --renew`, then check `op --broker-status`. Approve each account once in the new terminal.
+Verify the archive with `shasum -a 256 -c SHA256SUMS`. From the extracted directory run `python3 install.py`, or keep `--renew` if you already use renewal. Run `python3 -I ~/.local/lib/op-broker/install.py --link-codex` to enable routing. In a Codex shell, compare the PID from `op --broker-status` with the one from `/opt/homebrew/bin/op --broker-status` or `/usr/local/bin/op --broker-status` on Intel.
 
-The broker checks for authorized sessions every eight minutes while the Mac is unlocked. A locked console, an expired session or a missed deadline can require another approval. 1Password's 12-hour limit still applies. No credentials or account output are saved by the broker.
+This changes the shared Homebrew symlink. The signed 1Password executable stays in place. Other users, shells without a Codex session marker, explicit native calls, service accounts and Connect continue to use the native CLI. Calls to the versioned executable can still bypass routing. All processes under your macOS user can share approved broker access. Read [SECURITY.md](https://github.com/gbasin/op-broker/blob/v0.3.0/SECURITY.md) before opting in.
 
-**Security:** All processes running as your macOS user can share the approved account's CLI access for longer. Keep device-lock protection enabled. Read [SECURITY.md](https://github.com/gbasin/op-broker/blob/v0.2.0/SECURITY.md) before enabling renewal.
+A Homebrew upgrade may reset the link. Repeat the linking command if needed. To restore the original link without stopping the broker, use `python3 -I ~/.local/lib/op-broker/install.py --unlink-codex`.
 
-To return to default behavior, stop the broker and reinstall without `--renew`.
-
-Requires Python 3.11 or later, tmux, the signed 1Password CLI and desktop app integration. Verify the attached source archive with `shasum -a 256 -c SHA256SUMS`. There is no automatic updater.
+Requires Python 3.11 or later, tmux, the signed 1Password CLI and desktop app integration. Routing requires a user-owned Homebrew cask installation. There is no automatic updater.

@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import shlex
 import subprocess
 import sys
@@ -16,6 +17,90 @@ HOME_DIR = Path.home()
 RUNTIME = HOME_DIR / ".local/lib/op-broker"
 BIN = HOME_DIR / ".local/bin"
 MARKER = "# Managed by op-broker; signed native CLI is preserved."
+
+
+BREW_LINK = Path(
+    "/opt/homebrew/bin/op" if os.uname().machine == "arm64" else "/usr/local/bin/op"
+)
+
+
+def codex_shim(native):
+    return f"""#!/bin/sh
+# Managed by op-broker for Codex shells only.
+if [ -n "${{CODEX_THREAD_ID:-}}${{CODEX_SESSION_ID:-}}" ] &&
+   [ "${{OP_BROKER_BYPASS:-}}" != 1 ] &&
+   [ -z "${{OP_SERVICE_ACCOUNT_TOKEN:-}}${{OP_CONNECT_HOST:-}}" ] &&
+   [ "$(/usr/bin/id -u)" = {os.getuid()} ]; then
+  export OP_BROKER_REAL={shlex.quote(str(BREW_LINK))}
+  exec {shlex.quote(str(BIN / "op"))} "$@"
+fi
+exec {shlex.quote(str(native))} "$@"
+""".encode()
+
+
+def verify_native(native):
+    requirement = (
+        'anchor apple generic and identifier "com.1password.op" '
+        'and certificate leaf[subject.OU] = "2BUA8C4S2C"'
+    )
+    subprocess.run(
+        ["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, native],
+        check=True,
+    )
+
+
+def set_codex_link(enable, *, before_swap=None):
+    link = BREW_LINK
+    name = f"op-broker-codex-{os.getuid()}"
+    if not link.is_symlink() or (not enable and link.readlink().name != name):
+        if enable:
+            raise SystemExit("Expected a Homebrew op symlink")
+        return
+    target = link.readlink()
+    native = target.with_name("op")
+    shim = target.with_name(name)
+    if (
+        target not in (native, shim)
+        or native.parent.parent != link.parents[1] / "Caskroom/1password-cli"
+        or native.resolve() != native
+        or not native.is_file()
+        or not os.access(native, os.X_OK)
+        or link.lstat().st_uid != os.getuid()
+        or any(
+            p.stat().st_uid != os.getuid() or p.stat().st_mode & 0o022
+            for p in (native, native.parent, link.parent)
+        )
+    ):
+        raise SystemExit("Expected an owner-managed 1Password CLI cask")
+    verify_native(native)
+    script = codex_shim(native)
+    if shim.is_symlink() or (
+        shim.exists()
+        and (
+            not shim.is_file()
+            or shim.stat().st_uid != os.getuid()
+            or shim.stat().st_mode & 0o7777 != 0o755
+            or shim.read_bytes() != script
+        )
+    ):
+        raise SystemExit("Refusing to replace a modified Codex shim")
+    if enable and not shim.exists():
+        with tempfile.TemporaryDirectory(dir=shim.parent) as temp:
+            new = Path(temp) / name
+            new.write_bytes(script)
+            new.chmod(0o755)
+            os.link(new, shim)
+    with tempfile.TemporaryDirectory(dir=link.parent) as temp:
+        new = Path(temp) / "op"
+        new.symlink_to(shim if enable else native)
+        os.lchmod(new, link.lstat().st_mode & 0o777)
+        if link.readlink() != target:
+            raise SystemExit("Homebrew link changed during installation")
+        if before_swap:
+            before_swap()
+        os.replace(new, link)
+    if not enable:
+        shim.unlink(missing_ok=True)
 
 
 def atomic(path, data, mode):
@@ -31,22 +116,72 @@ def atomic(path, data, mode):
         Path(name).unlink(missing_ok=True)
 
 
+def save_manifest(path, state):
+    atomic(path, json.dumps(state, indent=2).encode(), 0o600)
+
+
+def update_link(manifest, installed, enable):
+    if enable:
+        if HOME_DIR.resolve() != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
+            raise SystemExit(
+                "Use your login home to configure the shared Homebrew link"
+            )
+        if installed.get("real") != str(BREW_LINK):
+            raise SystemExit("Codex linking requires the standard Homebrew CLI path")
+    elif not installed.get("codex_link"):
+        return
+    if installed.get("codex_link", str(BREW_LINK)) != str(BREW_LINK):
+        raise SystemExit("Use the original Homebrew prefix to remove Codex routing")
+    if enable:
+        installed["codex_link"] = str(BREW_LINK)
+        set_codex_link(True, before_swap=lambda: save_manifest(manifest, installed))
+    else:
+        set_codex_link(False)
+        installed.pop("codex_link")
+        save_manifest(manifest, installed)
+
+
 def main():
     manifest = RUNTIME / "manifest.json"
+    if sys.argv[1:] == ["--link-codex"]:
+        if not manifest.is_file():
+            raise SystemExit("Install op-broker first")
+        installed = json.loads(manifest.read_text())
+        files = installed["files"]
+        for name in ("op", "op-native"):
+            launcher = BIN / name
+            if (
+                launcher.is_symlink()
+                or not os.access(launcher, os.X_OK)
+                or hashlib.sha256(launcher.read_bytes()).hexdigest()
+                != files.get(str(launcher))
+            ):
+                raise SystemExit("Expected a managed " + str(launcher))
+        update_link(manifest, installed, True)
+        print("Codex routing enabled at " + str(BREW_LINK))
+        return
+    if sys.argv[1:] == ["--unlink-codex"]:
+        update_link(manifest, json.loads(manifest.read_text()), False)
+        return
     if sys.argv[1:] == ["--uninstall"]:
         if not manifest.is_file():
             raise SystemExit("No managed installation found")
-        files = json.loads(manifest.read_text())["files"]
+        installed = json.loads(manifest.read_text())
+        files = installed["files"]
         # Validate all files before deleting any, preserving subsequent user edits.
         for name, digest in files.items():
             p = Path(name)
             if p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() != digest:
                 raise SystemExit("Refusing to remove a modified managed file: " + name)
         r = subprocess.run(
-            [str(BIN / "op"), "--broker-stop"], capture_output=True, timeout=10
+            [str(BIN / "op"), "--broker-stop"],
+            capture_output=True,
+            timeout=10,
+            check=False,
         )
         if r.returncode and b"not running" not in r.stderr:
             raise SystemExit("Could not stop broker; no installed files removed")
+        update_link(manifest, installed, False)
         for name in files:
             Path(name).unlink(missing_ok=True)
         manifest.unlink()
@@ -87,8 +222,11 @@ def main():
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if RUNTIME.stat().st_uid != os.getuid() or RUNTIME.stat().st_mode & 0o077:
         raise SystemExit("Runtime directory must be owned by you and mode 0700")
+    installed = {}
     if manifest.is_file():
         installed = json.loads(manifest.read_text())
+        if installed.get("codex_link") and installed["codex_link"] != real:
+            raise SystemExit("Run --unlink-codex before changing the native CLI path")
         if installed.get("renew") and not options.renew:
             from op_broker import open_lock, secure_dir, state_directory
 
@@ -110,12 +248,12 @@ def main():
                 )
     for name in ("op", "op-native", "op-broker-uninstall"):
         p = BIN / name
-        if p.exists() or p.is_symlink():
-            if p.is_symlink() or (
-                MARKER not in p.read_text()
-                and "# Managed by op-broker; signed CLI remains " not in p.read_text()
-            ):
-                raise SystemExit("Refusing to overwrite existing " + str(p))
+        if p.is_symlink() or (
+            p.exists()
+            and MARKER not in p.read_text()
+            and "# Managed by op-broker; signed CLI remains " not in p.read_text()
+        ):
+            raise SystemExit("Refusing to overwrite existing " + str(p))
     files = {}
     payloads = {
         RUNTIME / "op_broker.py": (ROOT / "op_broker.py").read_bytes(),
@@ -143,7 +281,9 @@ def main():
         + ' "$@"\n'
     )
     payloads[BIN / "op"] = launcher.encode()
-    payloads[BIN / "op-native"] = script(shlex.quote(real))
+    payloads[BIN / "op-native"] = script(
+        "/usr/bin/env OP_BROKER_BYPASS=1 " + shlex.quote(real)
+    )
     payloads[BIN / "op-broker-uninstall"] = (
         "#!/bin/sh\n"
         + MARKER
@@ -156,11 +296,8 @@ def main():
     for path, data in payloads.items():
         atomic(path, data, 0o600 if path.name.endswith((".py", ".md")) else 0o700)
         files[str(path)] = hashlib.sha256(data).hexdigest()
-    atomic(
-        manifest,
-        json.dumps({"files": files, "renew": options.renew}, indent=2).encode(),
-        0o600,
-    )
+    installed.update(files=files, renew=options.renew, real=real)
+    save_manifest(manifest, installed)
     print("Installed " + str(BIN / "op") + "; native CLI preserved at " + real)
     print("Rollback: " + str(BIN / "op-broker-uninstall"))
 
