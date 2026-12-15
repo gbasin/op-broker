@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — 2026-12-15
+
+- Add `--link-agents` to route Homebrew CLI calls from Codex, Claude Code and Antigravity through one broker. Existing Codex-only installations keep their scope.
+- Switch back with `--link-codex` or restore native routing with `--unlink-agents` without restarting the worker.
+- Recheck the Homebrew link and managed scripts when switching profiles so changes made during the manifest write are preserved.
+
 ## 0.3.0 — 2026-12-15
 
 - Route absolute Homebrew CLI calls from Codex through the existing broker with opt-in `--link-codex`.

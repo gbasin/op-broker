@@ -121,26 +121,133 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(self.link.lstat().st_mode & 0o777, 0o755)
             self.assertFalse(shim.exists())
 
+    def test_agent_opt_in_switches_profiles_on_the_same_worker(self):
+        native = self.setup_cask()
+        self.run_install("--real-op", str(self.link), "--renew")
+        env = {k: os.environ[k] for k in ("HOME", "PATH", "OP_BROKER_DIR")}
+        markers = (
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        )
+        direct = b"native --broker-status|"
+
+        def status(executable=self.link, **extra):
+            return subprocess.check_output(
+                [executable, "--broker-status"], env=dict(env, **extra), timeout=5
+            )
+
+        pid = json.loads(status(self.bin / "op"))["pid"]
+        with patch.object(installer, "verify_native"):
+            self.run_install("--link-codex")
+            original = self.link.read_bytes()
+            for key in markers[2:]:
+                self.assertEqual(status(**{key: "1"}), direct)
+            self.run_install("--link-agents")
+            agents = self.link.readlink()
+            self.run_install("--link-agents")
+            self.assertEqual(status(), direct)
+            self.assertEqual(status(**dict.fromkeys(markers, "")), direct)
+            for key in markers:
+                with self.subTest(key=key):
+                    info = json.loads(status(**{key: "1"}))
+                    self.assertEqual(info["pid"], pid)
+                    self.assertTrue(info["renewal"]["enabled"])
+                    for bypass in (
+                        "OP_BROKER_BYPASS",
+                        "OP_SERVICE_ACCOUNT_TOKEN",
+                        "OP_CONNECT_HOST",
+                        "OP_CONNECT_TOKEN",
+                    ):
+                        self.assertEqual(status(**{key: "1", bypass: "1"}), direct)
+                    self.assertEqual(
+                        status(self.bin / "op-native", **{key: "1"}), direct
+                    )
+            other = self.root / "other-uid"
+            with patch.object(installer.os, "getuid", return_value=os.getuid() + 1):
+                other.write_bytes(installer.homebrew_shim(native, "agents"))
+            other.chmod(0o755)
+            self.assertEqual(status(other, CLAUDECODE="1"), direct)
+            self.run_install("--link-codex")
+            self.assertEqual(self.link.read_bytes(), original)
+            self.assertFalse(agents.exists())
+            self.assertEqual(status(ANTIGRAVITY_AGENT="1"), direct)
+            self.assertEqual(json.loads(status(CODEX_SESSION_ID="a"))["pid"], pid)
+            self.run_install("--link-agents")
+            self.run_install("--unlink-agents")
+            self.assertEqual(self.link.readlink(), native)
+            self.assertFalse(agents.exists())
+            self.run_install("--link-agents")
+            self.run_install("--uninstall")
+            self.assertEqual(self.link.readlink(), native)
+            self.assertFalse(agents.exists())
+
+    def test_agent_link_preserves_existing_codex_link_on_conflict(self):
+        native = self.setup_cask()
+        self.run_install("--real-op", str(self.link))
+        with patch.object(installer, "verify_native"):
+            self.run_install("--link-codex")
+            original = self.link.readlink()
+            foreign = native.with_name(f"op-broker-agents-{os.getuid()}")
+            foreign.write_text("user-owned")
+            with self.assertRaisesRegex(SystemExit, "modified"):
+                self.run_install("--link-agents")
+            self.assertEqual(self.link.readlink(), original)
+            self.run_install("--uninstall")
+            self.assertEqual(foreign.read_text(), "user-owned")
+
+    def test_profile_switch_keeps_a_concurrent_homebrew_upgrade(self):
+        native = self.setup_cask()
+        upgraded = native.parent.parent / "1.1.0/op"
+        upgraded.parent.mkdir()
+        upgraded.write_bytes(native.read_bytes())
+        upgraded.chmod(0o755)
+
+        def upgrade():
+            self.link.unlink()
+            self.link.symlink_to(upgraded)
+
+        with patch.object(installer, "verify_native"):
+            installer.set_homebrew_link("codex")
+            with self.assertRaisesRegex(SystemExit, "link changed"):
+                installer.set_homebrew_link("agents", before_swap=upgrade)
+            self.assertEqual(self.link.readlink(), upgraded)
+
+    def test_profile_switch_preserves_an_edit_during_manifest_write(self):
+        self.setup_cask()
+        with patch.object(installer, "verify_native"):
+            installer.set_homebrew_link("codex")
+            current = self.link.readlink()
+            with self.assertRaisesRegex(SystemExit, "modified"):
+                installer.set_homebrew_link(
+                    "agents", before_swap=lambda: current.write_text("user change")
+                )
+            self.assertEqual(self.link.readlink(), current)
+            self.assertEqual(current.read_text(), "user change")
+
     def test_codex_link_preserves_unrecognized_or_changed_files(self):
         native = self.setup_cask()
         with (
             patch.object(installer, "verify_native", side_effect=RuntimeError),
             self.assertRaises(RuntimeError),
         ):
-            installer.set_codex_link(True)
+            installer.set_homebrew_link("codex")
         self.assertEqual(self.link.readlink(), native)
         with patch.object(installer, "verify_native"):
-            installer.set_codex_link(True)
+            installer.set_homebrew_link("codex")
             shim = self.link.readlink()
             shim.write_text("user edit")
-            for enable in (True, False):
+            for profile in ("codex", "agents", None):
                 with self.assertRaisesRegex(SystemExit, "modified"):
-                    installer.set_codex_link(enable)
+                    installer.set_homebrew_link(profile)
             self.link.unlink()
             self.link.write_text("other tool")
-            installer.set_codex_link(False)
+            installer.set_homebrew_link(None)
             with self.assertRaisesRegex(SystemExit, "symlink"):
-                installer.set_codex_link(True)
+                installer.set_homebrew_link("codex")
             self.assertEqual(self.link.read_text(), "other tool")
 
     def test_unrelated_installation_never_changes_homebrew_on_removal(self):
@@ -205,13 +312,13 @@ class InstallTests(unittest.TestCase):
         with patch.object(installer, "verify_native"):
             native.parent.chmod(0o777)
             with self.assertRaisesRegex(SystemExit, "owner-managed"):
-                installer.set_codex_link(True)
+                installer.set_homebrew_link("codex")
             native.parent.chmod(0o755)
-            installer.set_codex_link(True)
+            installer.set_homebrew_link("codex")
             shim = self.link.readlink()
             shim.chmod(0o644)
             with self.assertRaisesRegex(SystemExit, "modified"):
-                installer.set_codex_link(True)
+                installer.set_homebrew_link("codex")
 
     def test_install_and_hash_checked_rollback(self):
         self.run_install()

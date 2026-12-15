@@ -24,12 +24,30 @@ BREW_LINK = Path(
 )
 
 
-def codex_shim(native):
+def homebrew_shim(native, profile):
+    markers = ["CODEX_THREAD_ID", "CODEX_SESSION_ID"]
+    credentials = ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_HOST"]
+    label = "Codex"
+    if profile == "agents":
+        markers.extend(
+            [
+                "CLAUDECODE",
+                "CLAUDE_CODE_SESSION_ID",
+                "ANTIGRAVITY_AGENT",
+                "ANTIGRAVITY_CONVERSATION_ID",
+            ]
+        )
+        credentials.append("OP_CONNECT_TOKEN")
+        label = "Codex, Claude Code and Antigravity"
+
+    def variables(names):
+        return "".join("${" + name + ":-}" for name in names)
+
     return f"""#!/bin/sh
-# Managed by op-broker for Codex shells only.
-if [ -n "${{CODEX_THREAD_ID:-}}${{CODEX_SESSION_ID:-}}" ] &&
+# Managed by op-broker for {label} shells only.
+if [ -n "{variables(markers)}" ] &&
    [ "${{OP_BROKER_BYPASS:-}}" != 1 ] &&
-   [ -z "${{OP_SERVICE_ACCOUNT_TOKEN:-}}${{OP_CONNECT_HOST:-}}" ] &&
+   [ -z "{variables(credentials)}" ] &&
    [ "$(/usr/bin/id -u)" = {os.getuid()} ]; then
   export OP_BROKER_REAL={shlex.quote(str(BREW_LINK))}
   exec {shlex.quote(str(BIN / "op"))} "$@"
@@ -49,18 +67,41 @@ def verify_native(native):
     )
 
 
-def set_codex_link(enable, *, before_swap=None):
+def check_shim(path, script):
+    if path.is_symlink() or (
+        path.exists()
+        and (
+            not path.is_file()
+            or path.stat().st_uid != os.getuid()
+            or path.stat().st_mode & 0o7777 != 0o755
+            or path.read_bytes() != script
+        )
+    ):
+        raise SystemExit("Refusing to replace a modified Homebrew shim")
+
+
+def require_link(link, expected):
+    if not link.is_symlink() or link.readlink() != expected:
+        raise SystemExit("Homebrew link changed during installation")
+
+
+def set_homebrew_link(profile, *, before_swap=None):
     link = BREW_LINK
-    name = f"op-broker-codex-{os.getuid()}"
-    if not link.is_symlink() or (not enable and link.readlink().name != name):
-        if enable:
+    if not link.is_symlink():
+        if profile:
             raise SystemExit("Expected a Homebrew op symlink")
         return
     target = link.readlink()
     native = target.with_name("op")
-    shim = target.with_name(name)
+    shims = {
+        name: native.with_name(f"op-broker-{name}-{os.getuid()}")
+        for name in ("codex", "agents")
+    }
+    current = next((name for name, path in shims.items() if path == target), None)
+    if not profile and not current:
+        return
     if (
-        target not in (native, shim)
+        (target != native and not current)
         or native.parent.parent != link.parents[1] / "Caskroom/1password-cli"
         or native.resolve() != native
         or not native.is_file()
@@ -73,34 +114,36 @@ def set_codex_link(enable, *, before_swap=None):
     ):
         raise SystemExit("Expected an owner-managed 1Password CLI cask")
     verify_native(native)
-    script = codex_shim(native)
-    if shim.is_symlink() or (
-        shim.exists()
-        and (
-            not shim.is_file()
-            or shim.stat().st_uid != os.getuid()
-            or shim.stat().st_mode & 0o7777 != 0o755
-            or shim.read_bytes() != script
-        )
-    ):
-        raise SystemExit("Refusing to replace a modified Codex shim")
-    if enable and not shim.exists():
-        with tempfile.TemporaryDirectory(dir=shim.parent) as temp:
-            new = Path(temp) / name
-            new.write_bytes(script)
-            new.chmod(0o755)
-            os.link(new, shim)
+    if current:
+        check_shim(target, homebrew_shim(native, current))
+    destination = native
+    if profile:
+        destination = shims[profile]
+        script = homebrew_shim(native, profile)
+        check_shim(destination, script)
     with tempfile.TemporaryDirectory(dir=link.parent) as temp:
         new = Path(temp) / "op"
-        new.symlink_to(shim if enable else native)
+        new.symlink_to(destination)
         os.lchmod(new, link.lstat().st_mode & 0o777)
-        if link.readlink() != target:
-            raise SystemExit("Homebrew link changed during installation")
         if before_swap:
             before_swap()
+        require_link(link, target)
+        if current:
+            check_shim(target, homebrew_shim(native, current))
+        if profile:
+            if not destination.exists():
+                with tempfile.TemporaryDirectory(dir=native.parent) as stage:
+                    staged = Path(stage) / destination.name
+                    staged.write_bytes(script)
+                    staged.chmod(0o755)
+                    os.link(staged, destination)
+            check_shim(destination, script)
+        require_link(link, target)
         os.replace(new, link)
-    if not enable:
-        shim.unlink(missing_ok=True)
+    if current and target != destination:
+        check_shim(target, homebrew_shim(native, current))
+        require_link(link, destination)
+        target.unlink(missing_ok=True)
 
 
 def atomic(path, data, mode):
@@ -120,30 +163,32 @@ def save_manifest(path, state):
     atomic(path, json.dumps(state, indent=2).encode(), 0o600)
 
 
-def update_link(manifest, installed, enable):
-    if enable:
+def update_link(manifest, installed, profile):
+    if profile:
         if HOME_DIR.resolve() != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
             raise SystemExit(
                 "Use your login home to configure the shared Homebrew link"
             )
         if installed.get("real") != str(BREW_LINK):
-            raise SystemExit("Codex linking requires the standard Homebrew CLI path")
+            raise SystemExit("Agent routing requires the standard Homebrew CLI path")
     elif not installed.get("codex_link"):
         return
     if installed.get("codex_link", str(BREW_LINK)) != str(BREW_LINK):
-        raise SystemExit("Use the original Homebrew prefix to remove Codex routing")
-    if enable:
+        raise SystemExit("Use the original Homebrew prefix to remove agent routing")
+    if profile:
         installed["codex_link"] = str(BREW_LINK)
-        set_codex_link(True, before_swap=lambda: save_manifest(manifest, installed))
+        set_homebrew_link(
+            profile, before_swap=lambda: save_manifest(manifest, installed)
+        )
     else:
-        set_codex_link(False)
+        set_homebrew_link(None)
         installed.pop("codex_link")
         save_manifest(manifest, installed)
 
 
 def main():
     manifest = RUNTIME / "manifest.json"
-    if sys.argv[1:] == ["--link-codex"]:
+    if sys.argv[1:] in (["--link-codex"], ["--link-agents"]):
         if not manifest.is_file():
             raise SystemExit("Install op-broker first")
         installed = json.loads(manifest.read_text())
@@ -157,11 +202,12 @@ def main():
                 != files.get(str(launcher))
             ):
                 raise SystemExit("Expected a managed " + str(launcher))
-        update_link(manifest, installed, True)
-        print("Codex routing enabled at " + str(BREW_LINK))
+        profile = sys.argv[1].removeprefix("--link-")
+        update_link(manifest, installed, profile)
+        print(f"Homebrew routing enabled at {BREW_LINK} ({profile})")
         return
-    if sys.argv[1:] == ["--unlink-codex"]:
-        update_link(manifest, json.loads(manifest.read_text()), False)
+    if sys.argv[1:] in (["--unlink-codex"], ["--unlink-agents"]):
+        update_link(manifest, json.loads(manifest.read_text()), None)
         return
     if sys.argv[1:] == ["--uninstall"]:
         if not manifest.is_file():
@@ -181,7 +227,7 @@ def main():
         )
         if r.returncode and b"not running" not in r.stderr:
             raise SystemExit("Could not stop broker; no installed files removed")
-        update_link(manifest, installed, False)
+        update_link(manifest, installed, None)
         for name in files:
             Path(name).unlink(missing_ok=True)
         manifest.unlink()
